@@ -91,3 +91,18 @@ def test_redis_failure_fails_open():
     client = TestClient(app)
     assert client.get("/x").status_code == 200
     assert client.get("/x").status_code == 200
+
+
+def test_csrf_requires_matching_cookie():
+    app = make_app(csrf=(CSRFMiddleware, {"secret_key": "test-secret"}))
+    client = TestClient(app)
+    mw = CSRFMiddleware(None, secret_key="test-secret")
+    token = mw._generate_token()
+    # valid signature but no cookie -> replay from another browser is rejected
+    assert client.post("/write", headers={"X-CSRF-Token": token}).status_code == 403
+    # cookie differs from header -> rejected
+    client.cookies.set("csrf_token", mw._generate_token())
+    assert client.post("/write", headers={"X-CSRF-Token": token}).status_code == 403
+    # cookie matches header -> allowed
+    client.cookies.set("csrf_token", token)
+    assert client.post("/write", headers={"X-CSRF-Token": token}).status_code == 200

@@ -76,3 +76,61 @@ async def test_refetch_is_rate_limited():
         with pytest.raises(AuthenticationError):
             await v.verify("tok")
     assert fetch.await_count == 1
+
+
+def _rsa_pair():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from jose import jwk
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    pub = jwk.construct(key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    ), "RS256").to_dict()
+    pub["kid"] = "k1"
+    return pem, {"keys": [pub]}
+
+
+def _token(pem, **over):
+    from jose import jwt as j
+
+    claims = {
+        "iss": "http://keycloak:8080/realms/test",
+        "aud": "test-web",
+        "exp": int(time.time()) + 300,
+        "typ": "Bearer",
+        "sub": "u1",
+    }
+    claims.update(over)
+    claims = {k: v for k, v in claims.items() if v is not None}
+    return j.encode(claims, pem, algorithm="RS256", headers={"kid": "k1"})
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"iss": "http://evil/realms/test"},
+        {"aud": "other-client"},
+        {"aud": None},
+        {"typ": "Refresh"},
+        {"exp": None},
+    ],
+)
+async def test_verify_rejects_bad_claims(over):
+    pem, jwks = _rsa_pair()
+    v = make_verifier(min_refetch_seconds=3600)
+    with patch.object(v, "_fetch_jwks", new=AsyncMock(return_value=jwks)):
+        with pytest.raises(AuthenticationError):
+            await v.verify(_token(pem, **over))
+
+
+async def test_verify_accepts_valid_access_token():
+    pem, jwks = _rsa_pair()
+    v = make_verifier()
+    with patch.object(v, "_fetch_jwks", new=AsyncMock(return_value=jwks)):
+        assert (await v.verify(_token(pem)))["sub"] == "u1"

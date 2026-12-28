@@ -29,12 +29,15 @@ class KeycloakVerifier:
         client_id: str,
         jwks_ttl_seconds: int = 3600,
         min_refetch_seconds: int = 30,
+        issuer: Optional[str] = None,
     ):
         self.url = url.rstrip("/")
         self.realm = realm
         self.client_id = client_id
         self.jwks_ttl_seconds = jwks_ttl_seconds
         self.min_refetch_seconds = min_refetch_seconds
+        # Pass `issuer` when the public URL in tokens differs from the internal `url` used to fetch JWKS.
+        self.issuer = issuer or f"{self.url}/realms/{realm}"
         self._jwks: Optional[dict] = None
         self._jwks_fetched_at: float = 0.0
 
@@ -80,4 +83,15 @@ class KeycloakVerifier:
                 raise AuthenticationError("Invalid token") from exc
 
     def _decode(self, token: str, jwks: dict) -> dict:
-        return jwt.decode(token, jwks, algorithms=["RS256"], audience=self.client_id)
+        claims = jwt.decode(
+            token,
+            jwks,
+            algorithms=["RS256"],
+            audience=self.client_id,
+            issuer=self.issuer,
+            options={"require_aud": True, "require_iss": True, "require_exp": True},
+        )
+        # Keycloak access tokens are typ=Bearer; refresh and ID tokens must not authenticate API calls.
+        if claims.get("typ") != "Bearer":
+            raise JWTError("Invalid token type")
+        return claims

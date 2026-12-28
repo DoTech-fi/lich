@@ -86,7 +86,15 @@ class CSRFMiddleware(BaseHTTPMiddleware):
                 token = form.get("_csrf_token")
 
         # Validate token
-        if not token or not self._validate_token(token):
+        # Double-submit cookie: the header/form token must equal the browser's cookie AND carry a valid signature,
+        # so a token minted for one browser cannot be replayed from another.
+        cookie_token = request.cookies.get(self.cookie_name)
+        if (
+            not token
+            or not cookie_token
+            or not hmac.compare_digest(token, cookie_token)
+            or not self._validate_token(token)
+        ):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "CSRF token missing or invalid"}
@@ -106,7 +114,14 @@ def get_csrf_router(secret_key: str):
 
     @router.get("/csrf-token")
     async def get_csrf_token():
-        """Get a new CSRF token for form submissions."""
-        return {"csrf_token": middleware._generate_token()}
+        """Get a new CSRF token; also sets it as a cookie (double-submit)."""
+        from fastapi.responses import JSONResponse as _JSON
+
+        token = middleware._generate_token()
+        response = _JSON({"csrf_token": token})
+        response.set_cookie(
+            middleware.cookie_name, token, secure=True, samesite="lax", httponly=False
+        )
+        return response
 
     return router

@@ -1,3 +1,7 @@
+import pathlib
+import re
+
+import pytest as _pytest
 import pytest
 
 from lich_core.config import LichSettings
@@ -46,3 +50,23 @@ def test_validate_secrets_ok_in_production_with_real_secrets():
         jwt_secret_key="y" * 43,
     )
     s.validate_secrets()  # no raise
+
+
+_EXAMPLE = next(pathlib.Path(__file__).resolve().parents[2].glob("template/*/.env.example"), None)
+
+
+@_pytest.mark.skipif(_EXAMPLE is None, reason="template .env.example not found")
+@_pytest.mark.parametrize("var,field", [("JWT_SECRET_KEY", "jwt_secret_key"), ("SECRET_KEY", "secret_key")])
+def test_every_env_example_secret_is_rejected_in_production(var, field):
+    text = _EXAMPLE.read_text()
+    value = re.search(rf"^{var}=(.*)$", text, re.M).group(1).strip()
+    kwargs = {"environment": "production", "secret_key": "a" * 64, "jwt_secret_key": "b" * 64}
+    kwargs[field] = value
+    with _pytest.raises(LichConfigError):
+        LichSettings(_env_file=None, **kwargs).validate_secrets()
+
+
+@_pytest.mark.parametrize("value", ["dev-secret-key-change-in-production", "Your_Secret_Key", "short"])
+def test_known_defaults_and_short_secrets_rejected(value):
+    with _pytest.raises(LichConfigError):
+        LichSettings(_env_file=None, environment="production", secret_key="a" * 64, jwt_secret_key=value).validate_secrets()

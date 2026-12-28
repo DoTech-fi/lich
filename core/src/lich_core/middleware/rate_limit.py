@@ -8,9 +8,10 @@ Usage:
     app.add_middleware(RateLimitMiddleware, requests_per_minute=60)
     app.add_middleware(RateLimitMiddleware, requests_per_minute=60, redis_url="redis://redis:6379/0")
 """
+import ipaddress
 import logging
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -21,16 +22,43 @@ logger = logging.getLogger("lich_core.rate_limit")
 EXEMPT_PATHS = ("/health", "/api/health", "/ready", "/api/ready")
 
 
-def client_ip_from(request: Request) -> str:
-    """Original client IP, honoring X-Forwarded-For behind Traefik/Nginx."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+def _parse_networks(trusted: Sequence[str]):
+    return [ipaddress.ip_network(t, strict=False) for t in trusted]
+
+
+def client_ip_from(request: Request, trusted_networks=()) -> str:
+    """Client IP for rate limiting.
+
+    X-Forwarded-For is honoured ONLY when the direct peer is a trusted proxy, and then the
+    right-most address that is not itself a trusted proxy is used (left-most entries are
+    client-controlled and spoofable). Without trusted proxies the socket peer is used.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if not trusted_networks:
+        return peer
+
+    def is_trusted(addr: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False
+        return any(ip in net for net in trusted_networks)
+
+    if not is_trusted(peer):
+        return peer
+    forwarded = request.headers.get("x-forwarded-for", "")
+    for hop in reversed([h.strip() for h in forwarded.split(",") if h.strip()]):
+        try:
+            ipaddress.ip_address(hop)
+        except ValueError:
+            return peer  # malformed header: fall back to the proxy's own address
+        if not is_trusted(hop):
+            return hop
+    return peer
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
-    """Trusts the first X-Forwarded-For hop; proxies must overwrite that header."""
+    """Fixed-window rate limiter keyed by client IP (see client_ip_from for proxy handling)."""
 
     def __init__(
         self,
@@ -38,6 +66,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         requests_per_minute: int = 60,
         redis_url: Optional[str] = None,
         sweep_interval_seconds: int = 60,
+        trusted_proxies: Sequence[str] = (),
+        max_tracked_clients: int = 100_000,
     ):
         super().__init__(app)
         self.requests_per_minute = requests_per_minute
@@ -45,6 +75,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._redis = None
         self._redis_url = redis_url
         self._sweep_interval = sweep_interval_seconds
+        self._trusted = _parse_networks(trusted_proxies)
+        self._max_clients = max_tracked_clients
         self._last_sweep = time.time()
 
     def _sweep(self, now: float) -> None:
@@ -74,6 +106,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if now - self._last_sweep >= self._sweep_interval:
             self._sweep(now)
         minute_ago = now - 60
+        if client_ip not in self.requests and len(self.requests) >= self._max_clients:
+            self._sweep(now)
+            if len(self.requests) >= self._max_clients:
+                return None  # table full of active clients: shed load instead of growing without bound
         stamps = [t for t in self.requests.get(client_ip, []) if t > minute_ago]
         if len(stamps) >= self.requests_per_minute:
             self.requests[client_ip] = stamps
@@ -86,7 +122,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in EXEMPT_PATHS:
             return await call_next(request)
 
-        client_ip = client_ip_from(request)
+        client_ip = client_ip_from(request, self._trusted)
         if self._redis_url:
             try:
                 remaining = await self._check_redis(client_ip)

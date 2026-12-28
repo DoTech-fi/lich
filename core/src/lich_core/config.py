@@ -18,6 +18,20 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from lich_core.errors import LichConfigError
 
 _PLACEHOLDER = "change-me"
+# Normalised (lowercase, "_" -> "-") substrings that mark a shipped/example secret.
+_PLACEHOLDER_MARKERS = (
+    "change-me",
+    "change-in-production",
+    "your-secret-key",
+    "your-client-secret",
+    "dev-secret",
+)
+_MIN_SECRET_LENGTH = 32
+
+
+def _is_placeholder(value: str) -> bool:
+    normalised = value.lower().replace("_", "-")
+    return any(marker in normalised for marker in _PLACEHOLDER_MARKERS)
 
 
 class LichSettings(BaseSettings):
@@ -34,6 +48,9 @@ class LichSettings(BaseSettings):
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000)
     api_prefix: str = Field(default="/api/v1")
+
+    # Reverse proxies (IPs/CIDRs) allowed to set X-Forwarded-For, e.g. TRUSTED_PROXIES='["172.16.0.0/12"]'
+    trusted_proxies: List[str] = Field(default=[])
 
     # CORS
     cors_origins: List[str] = Field(
@@ -120,14 +137,14 @@ class LichSettings(BaseSettings):
         names = ["secret_key"]
         if self.auth_strategy == "jwt_builtin":  # keycloak/none projects have no JWT signing key
             names.append("jwt_secret_key")
-        offending = [
-            name
-            for name in names
-            if _PLACEHOLDER in getattr(self, name).lower() or not getattr(self, name)
-        ]
+        offending = []
+        for name in names:
+            value = getattr(self, name)
+            if not value or _is_placeholder(value) or len(value) < _MIN_SECRET_LENGTH:
+                offending.append(name)
         if offending:
             raise LichConfigError(
-                "Refusing to start in production with placeholder secrets: "
+                "Refusing to start in production with placeholder or too-short (<32 chars) secrets: "
                 + ", ".join(offending)
                 + ". Generate real values, e.g.: python -c \"import secrets; print(secrets.token_urlsafe(48))\""
             )

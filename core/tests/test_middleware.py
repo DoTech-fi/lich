@@ -106,3 +106,50 @@ def test_csrf_requires_matching_cookie():
     # cookie matches header -> allowed
     client.cookies.set("csrf_token", token)
     assert client.post("/write", headers={"X-CSRF-Token": token}).status_code == 200
+
+
+def _xff_app(**kw):
+    from fastapi import FastAPI
+
+    from lich_core.middleware import RateLimitMiddleware
+
+    app = FastAPI()
+
+    @app.get("/x")
+    def x():
+        return {"ok": True}
+
+    app.add_middleware(RateLimitMiddleware, requests_per_minute=1, **kw)
+    return app
+
+
+def test_spoofed_xff_does_not_bypass_limit_without_trusted_proxy():
+    client = TestClient(_xff_app())
+    assert client.get("/x", headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 200
+    assert client.get("/x", headers={"X-Forwarded-For": "2.2.2.2"}).status_code == 429
+
+
+def test_xff_honoured_only_from_trusted_proxy_rightmost_untrusted():
+    # TestClient peer is "testclient" (not an IP) -> treat 'testclient' as untrusted unless we use a real peer
+    from lich_core.middleware.rate_limit import _parse_networks, client_ip_from
+
+    class Req:
+        def __init__(self, peer, xff):
+            self.client = type("C", (), {"host": peer})()
+            self.headers = {"x-forwarded-for": xff}
+
+    nets = _parse_networks(["10.0.0.0/8"])
+    assert client_ip_from(Req("10.0.0.5", "9.9.9.9, 7.7.7.7, 10.0.0.9"), nets) == "7.7.7.7"
+    assert client_ip_from(Req("8.8.8.8", "1.2.3.4"), nets) == "8.8.8.8"  # peer not trusted
+    assert client_ip_from(Req("10.0.0.5", "garbage"), nets) == "10.0.0.5"
+
+
+def test_tracked_clients_are_capped():
+    from lich_core.middleware import RateLimitMiddleware
+
+    mw = RateLimitMiddleware(None, requests_per_minute=5, max_tracked_clients=2)
+    now = time.time()
+    assert mw._check_memory("a", now) is not None
+    assert mw._check_memory("b", now) is not None
+    assert mw._check_memory("c", now) is None
+    assert len(mw.requests) == 2

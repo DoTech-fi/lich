@@ -27,6 +27,8 @@ class MiddlewareConfig:
     security_headers: bool = True
     rate_limit_per_minute: Optional[int] = 60
     rate_limit_redis_url: Optional[str] = None
+    # CIDRs/IPs of reverse proxies whose X-Forwarded-For may be trusted (defaults to settings.trusted_proxies)
+    trusted_proxies: Optional[Sequence[str]] = None
 
 
 def create_app(
@@ -70,6 +72,11 @@ def create_app(
             RateLimitMiddleware,
             requests_per_minute=middleware.rate_limit_per_minute,
             redis_url=middleware.rate_limit_redis_url,
+            trusted_proxies=(
+                middleware.trusted_proxies
+                if middleware.trusted_proxies is not None
+                else settings.trusted_proxies
+            ),
         )
     if middleware.security_headers:
         app.add_middleware(SecurityHeadersMiddleware)

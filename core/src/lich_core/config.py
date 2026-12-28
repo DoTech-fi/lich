@@ -1,0 +1,133 @@
+"""
+Settings configuration using Pydantic Settings.
+All configuration is loaded from environment variables.
+
+Projects subclass ``LichSettings`` to add domain fields and override defaults:
+
+    class Settings(LichSettings):
+        project_name: str = "myapp"
+
+``create_app()`` calls ``validate_secrets()`` during startup — a production
+deployment with default secrets refuses to boot (LichConfigError).
+"""
+from typing import List
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from lich_core.errors import LichConfigError
+
+_PLACEHOLDER = "change-me"
+
+
+class LichSettings(BaseSettings):
+    """Application settings loaded from environment."""
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", case_sensitive=False)
+
+    # Project
+    project_name: str = Field(default="lich-app")
+    environment: str = Field(default="development")
+    debug: bool = Field(default=True)
+
+    # API
+    api_host: str = Field(default="0.0.0.0")
+    api_port: int = Field(default=8000)
+    api_prefix: str = Field(default="/api/v1")
+
+    # CORS
+    cors_origins: List[str] = Field(
+        default=["http://localhost:3000", "http://localhost:3002", "http://localhost:4321"]
+    )
+
+    # PostgreSQL (used when the project installs lich-core[postgres])
+    db_host: str = Field(default="localhost")
+    db_port: int = Field(default=5432)
+    db_user: str = Field(default="app")
+    db_password: str = Field(default="app_secret")
+    db_name: str = Field(default="app")
+
+    # MongoDB (used when the project installs lich-core[mongo])
+    mongodb_host: str = Field(default="localhost")
+    mongodb_port: int = Field(default=27017)
+    mongodb_user: str = Field(default="app")
+    mongodb_password: str = Field(default="app_secret")
+    mongodb_db: str = Field(default="app")
+
+    # Redis
+    redis_host: str = Field(default="localhost")
+    redis_port: int = Field(default=6379)
+    redis_password: str = Field(default="")
+
+    # Keycloak
+    keycloak_url: str = Field(default="http://localhost:8080")
+    keycloak_realm: str = Field(default="app")
+    keycloak_client_id: str = Field(default="app-web")
+    keycloak_client_secret: str = Field(default="")
+
+    # JWT
+    jwt_secret_key: str = Field(default=f"your-secret-key-{_PLACEHOLDER}")
+    jwt_algorithm: str = Field(default="HS256")
+    jwt_access_token_expire_minutes: int = Field(default=30)
+    jwt_refresh_token_expire_days: int = Field(default=7)
+
+    # Google OAuth
+    google_client_id: str = Field(default="")
+    google_client_secret: str = Field(default="")
+    google_redirect_uri: str = Field(default="http://localhost:3000/auth/google/callback")
+
+    # Logging
+    log_level: str = Field(default="INFO")
+    log_format: str = Field(default="text")
+
+    # Security
+    secret_key: str = Field(default=f"your-secret-key-{_PLACEHOLDER}-in-production")
+
+    # Which auth strategy the project uses; drives which secrets the production guard demands.
+    # Template subclass pins this to the cookiecutter choice (jwt_builtin | keycloak | auth_proxy | none).
+    auth_strategy: str = Field(default="jwt_builtin")
+
+    @property
+    def database_url(self) -> str:
+        """Build async PostgreSQL URL."""
+        return (
+            f"postgresql+asyncpg://{self.db_user}:{self.db_password}"
+            f"@{self.db_host}:{self.db_port}/{self.db_name}"
+        )
+
+    @property
+    def mongodb_url(self) -> str:
+        """Build MongoDB URL."""
+        return (
+            f"mongodb://{self.mongodb_user}:{self.mongodb_password}"
+            f"@{self.mongodb_host}:{self.mongodb_port}/{self.mongodb_db}?authSource=admin"
+        )
+
+    @property
+    def redis_url(self) -> str:
+        """Build Redis URL."""
+        if self.redis_password:
+            return f"redis://:{self.redis_password}@{self.redis_host}:{self.redis_port}/0"
+        return f"redis://{self.redis_host}:{self.redis_port}/0"
+
+    def validate_secrets(self) -> None:
+        """Refuse to run production with placeholder secrets.
+
+        Raises LichConfigError listing every offending field.
+        """
+        if self.environment.lower() != "production":
+            return
+        names = ["secret_key"]
+        if self.auth_strategy == "jwt_builtin":  # keycloak/none projects have no JWT signing key
+            names.append("jwt_secret_key")
+        offending = [
+            name
+            for name in names
+            if _PLACEHOLDER in getattr(self, name).lower() or not getattr(self, name)
+        ]
+        if offending:
+            raise LichConfigError(
+                "Refusing to start in production with placeholder secrets: "
+                + ", ".join(offending)
+                + ". Generate real values, e.g.: python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+            )

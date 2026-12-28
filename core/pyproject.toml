@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lich-core"
+version = "0.1.0"  # D17: lich-core starts 0.1.0, reaches 1.0.0 at v2 GA
+description = "Lich runtime library: clean-architecture base classes, middleware, auth, and app factory"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Babak", email = "babak@dotech.fi" }]
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110.0",
+    "pydantic[email]>=2.5.0",   # [v1.15.3] template DTOs use EmailStr -> email-validator
+    "pydantic-settings>=2.1.0",
+]
+
+[project.optional-dependencies]
+postgres = ["sqlalchemy>=2.0.0", "asyncpg>=0.29.0"]
+# [v1.15.3] beanie 2.x breaks init_beanie against current motor (client.append_metadata) - keep <2
+mongo = ["motor>=3.3.0", "beanie>=1.24.0,<2"]
+redis = ["redis>=5.0.0"]
+# [v1.15.3] bcrypt>=4.1 removed bcrypt.__about__, which passlib 1.7.4 reads -> hashing crashes. Keep <4.1.
+# python-jose: template floor is 3.3.0; run pip-audit (v1 P4 gate) and raise the floor if it flags CVEs.
+auth = ["python-jose[cryptography]>=3.3.0", "passlib[bcrypt]>=1.7.4", "bcrypt>=4.0.1,<4.1", "httpx>=0.26.0"]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0", "httpx>=0.26.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+lich_core = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

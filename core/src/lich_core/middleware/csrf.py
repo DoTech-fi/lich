@@ -1,6 +1,10 @@
 """
 CSRF Protection Middleware - Protect against Cross-Site Request Forgery.
 
+Signed double-submit cookie (``__Host-`` prefixed: Secure, Path=/, no Domain, so sibling subdomains
+cannot plant it). Not bound to a user session: apps that need that should also check Origin /
+Sec-Fetch-Site on unsafe methods.
+
 To enable, add to main.py:
     from lich_core.middleware import CSRFMiddleware
     app.add_middleware(CSRFMiddleware, secret_key=settings.secret_key)
@@ -39,7 +43,7 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         app,
         secret_key: str,
         header_name: str = "X-CSRF-Token",
-        cookie_name: str = "csrf_token",
+        cookie_name: str = "__Host-csrf_token",
         exempt_paths: list = None,
     ):
         super().__init__(app)
@@ -120,7 +124,7 @@ def get_csrf_router(secret_key: str):
         token = middleware._generate_token()
         response = _JSON({"csrf_token": token})
         response.set_cookie(
-            middleware.cookie_name, token, secure=True, samesite="lax", httponly=False
+            middleware.cookie_name, token, secure=True, samesite="lax", httponly=False, path="/"
         )
         return response
 

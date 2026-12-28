@@ -101,10 +101,10 @@ def test_csrf_requires_matching_cookie():
     # valid signature but no cookie -> replay from another browser is rejected
     assert client.post("/write", headers={"X-CSRF-Token": token}).status_code == 403
     # cookie differs from header -> rejected
-    client.cookies.set("csrf_token", mw._generate_token())
+    client.cookies.set(mw.cookie_name, mw._generate_token())
     assert client.post("/write", headers={"X-CSRF-Token": token}).status_code == 403
     # cookie matches header -> allowed
-    client.cookies.set("csrf_token", token)
+    client.cookies.set(mw.cookie_name, token)
     assert client.post("/write", headers={"X-CSRF-Token": token}).status_code == 200
 
 

@@ -3,7 +3,7 @@
 
 # Core
 # lich-core runtime (middleware, settings, auth helpers, app factory)
-lich-core[{% if cookiecutter.database == 'postgresql' %}postgres{% else %}mongo{% endif %}{% if cookiecutter.use_redis == 'yes' %},redis{% endif %}{% if cookiecutter.auth_strategy in ('jwt_builtin', 'keycloak') %},auth{% endif %}]>=0.1.0
+lich-core[{% if cookiecutter.database == 'postgresql' %}postgres{% else %}mongo{% endif %}{% if cookiecutter.use_redis == 'yes' %},redis{% endif %}{% if cookiecutter.auth_strategy in ('jwt_builtin', 'keycloak') %},auth{% endif %}]==0.1.0  # exact pin: a higher version on PyPI must never silently win (dependency confusion)
 fastapi>=0.109.0
 uvicorn[standard]>=0.27.0
 pydantic[email]>=2.5.0

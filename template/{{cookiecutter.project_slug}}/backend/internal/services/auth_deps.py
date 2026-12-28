@@ -95,6 +95,12 @@ async def get_current_user(
     
     # Get or create user
     user = await user_service.user_repo.get_by_keycloak_id(keycloak_id)
+    if not user and payload.get("email_verified") is not True:
+        # Never provision/link by an email the identity provider has not verified (account takeover).
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email not verified at the identity provider",
+        )
     if not user:
         email = payload.get("email")
         if not email:

@@ -81,6 +81,9 @@ class LichSettings(BaseSettings):
     keycloak_realm: str = Field(default="app")
     keycloak_client_id: str = Field(default="app-web")
     keycloak_client_secret: str = Field(default="")
+    # Token issuer ("iss" claim). Empty = f"{keycloak_url}/realms/{keycloak_realm}"; set when the
+    # public issuer URL differs from the internal keycloak_url used to fetch JWKS.
+    keycloak_issuer: str = Field(default="")
 
     # JWT
     jwt_secret_key: str = Field(default=f"your-secret-key-{_PLACEHOLDER}")

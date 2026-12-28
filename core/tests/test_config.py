@@ -70,3 +70,9 @@ def test_every_env_example_secret_is_rejected_in_production(var, field):
 def test_known_defaults_and_short_secrets_rejected(value):
     with _pytest.raises(LichConfigError):
         LichSettings(_env_file=None, environment="production", secret_key="a" * 64, jwt_secret_key=value).validate_secrets()
+
+
+def test_keycloak_issuer_defaults_empty_and_reads_env(monkeypatch):
+    assert LichSettings(_env_file=None).keycloak_issuer == ""
+    monkeypatch.setenv("KEYCLOAK_ISSUER", "https://id.example.com/realms/app")
+    assert LichSettings(_env_file=None).keycloak_issuer == "https://id.example.com/realms/app"

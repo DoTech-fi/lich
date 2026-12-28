@@ -2,7 +2,7 @@
 Security Headers Middleware - Add security headers to responses.
 
 To enable, add to main.py:
-    from api.middleware.security import SecurityHeadersMiddleware
+    from lich_core.middleware import SecurityHeadersMiddleware
     app.add_middleware(SecurityHeadersMiddleware)
 """
 from typing import Callable

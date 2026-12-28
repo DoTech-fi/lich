@@ -17,8 +17,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install dependencies
+# Install dependencies (vendor/ holds a locally built lich-core wheel during pre-PyPI development / e2e;
+# it is empty in normal projects and pip simply falls through to PyPI)
 COPY requirements.txt .
+COPY vendor/ ./vendor/
+ENV PIP_FIND_LINKS=/app/vendor
+# Install a vendored lich-core wheel BY PATH first (pre-PyPI / e2e): requirements.txt then sees the exact
+# pinned version already installed and never asks PyPI for it (dependency-confusion safe).
+RUN if ls vendor/*.whl >/dev/null 2>&1; then pip install --no-cache-dir vendor/*.whl; fi
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 

@@ -2,6 +2,19 @@
 
 All notable changes to Lich Toolkit will be documented in this file.
 
+## [Unreleased]
+
+Generated projects now run on the `lich-core` runtime library (Phase 0 of v2). v1 copy-in projects are unaffected.
+
+### Changed
+- **Generated backends depend on `lich-core`** (`lich-core[postgres|mongo,redis,auth]>=0.1.0` in `requirements.txt`). Rate limiting, security headers, CSRF, settings base class, errors, `BaseEntity`, repository ports and JWT/Keycloak helpers come from `lich_core`; the local copies of `rate_limit.py`, `security.py` and `csrf.py` are removed. `pkg/errors/exceptions.py`, `internal/entities/base.py` and `auth_deps` keep their import paths as thin shims. `main.py` now builds the app with `create_app()`; lifespan hooks live in `internal/bootstrap.py`.
+- **Security headers and rate limiting are ON by default** (60 requests/min/IP; v1 shipped them commented out). Behind Traefik/nginx set `TRUSTED_PROXIES` (JSON list of proxy CIDRs, e.g. `["172.16.0.0/12"]`); `X-Forwarded-For` is ignored unless the direct peer is a trusted proxy, otherwise all clients share the proxy's IP.
+- **Production secret guard moved from import time to app startup** (`create_app` lifespan raises `LichConfigError`) and is stricter: known placeholders (`change-me`, `change-in-production`, `your-secret-key`, `dev-secret`, ...) and secrets shorter than 32 characters are rejected for `SECRET_KEY` (and `JWT_SECRET_KEY` with `jwt_builtin`). The `.env.example` values are placeholders by design; generate real ones with `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+- **Keycloak verification enforces issuer, audience, expiry and `typ=Bearer`**, with a cached JWKS. Set `KEYCLOAK_ISSUER` when the token issuer URL differs from the internal `KEYCLOAK_URL`.
+- **CSRF middleware (opt-in) is now a double-submit cookie**: the `csrf_token` cookie must match the `X-CSRF-Token` header.
+- `.env.example` `API_PREFIX` is now `/api` (routes already carry `/v1`; `/api/v1` would produce `/api/v1/v1/...`).
+- Docker builds copy an optional `vendor/` directory and set `PIP_FIND_LINKS`, so a locally built `lich-core` wheel can be used before it is on PyPI. The e2e golden path builds and vendors the wheel from `core/`.
+
 ## [1.15.3] - 2026-11-12
 
 Security follow-up to 1.15.2.

@@ -224,6 +224,13 @@ class UserService:
 
         existing = await self.user_repo.get_by_email(email)
         if existing:
+            # `sub` is the identity key. Never hand an account to a different IdP identity, and
+            # persist the link on first use so later logins match by keycloak_id, not by email.
+            if keycloak_id and existing.keycloak_id and existing.keycloak_id != keycloak_id:
+                raise ConflictError("This email is already linked to a different identity")
+            if keycloak_id and not existing.keycloak_id:
+                existing.keycloak_id = keycloak_id
+                existing = await self.user_repo.update(existing)
             return existing
 
         base_username = username or email.split("@")[0]

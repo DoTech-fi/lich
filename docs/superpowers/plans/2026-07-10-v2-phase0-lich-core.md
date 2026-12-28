@@ -2,7 +2,14 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **DRAFT (2026-07-10, written pre-v1-hardening):** Greenfield tasks are executable as-is. Tasks marked **[RE-VERIFY]** touch files that v1 hardening (phases 1-4) will change — re-read those files and adjust snippets before executing. Double-check pass planned with Opus.
+> **Verified against v1.15.3 on 2026-12-28** (static read only: template `backend/`, `scripts/e2e_local.sh`, `.github/workflows/{e2e,ci}.yml`, `cookiecutter.json`; no `core/` code exists yet and NOTHING in this plan has been executed). Changes made in this refresh, marked inline with **[v1.15.3]**:
+> - Tasks 13-14 rewritten against current code (they are no longer RE-VERIFY; their snippets were checked line-by-line against the files as they exist now).
+> - Task 1: dependency pins carried over from v1.15.x template repairs (`bcrypt>=4.0.1,<4.1`, `beanie>=1.24.0,<2`, `motor`, `pydantic[email]`).
+> - Task 3: BaseEntity keeps NAIVE UTC timestamps (tz-aware would break asyncpg inserts into the template's naive `DateTime` columns).
+> - Task 6: the template limiter already has idle-IP eviction (`_sweep_stale`, v1.13+) - core must keep parity, not "invent" it.
+> - Task 7: `authSource=admin` in `mongodb_url` (e2e mongo leg depends on it), `auth_strategy` field so the secret guard does not wrongly demand `JWT_SECRET_KEY` on keycloak/none projects, case-insensitive environment check.
+> - Task 11: `/ready` endpoint added; router prefix gotcha documented (template router already carries `/v1`).
+> - Tasks 1-5, 8, 10, 12 are greenfield and unchanged apart from the notes above; they are still unexecuted drafts and the usual TDD red/green step is the first real verification.
 
 **Goal:** Extract the shared runtime (entities, ports, services base, middleware, config, auth, app factory, DI) from the copy-in cookiecutter template into a versioned `lich-core` pip package, then shrink the template to skeleton + domain code.
 
@@ -40,8 +47,10 @@ core/                                  # NEW — runtime package, sibling of cli
 |   +-- config.py                      # LichSettings + validate_secrets() guard
 |-- tests/                             # mirrors src layout
 .github/workflows/publish-core.yml     # NEW — PyPI publish on core-v* tag
-template/{{cookiecutter.project_slug}}/backend/   # SHRUNK in Task 13 [RE-VERIFY]
-scripts/e2e_local.sh                   # MODIFIED in Task 14 [RE-VERIFY]
+template/{{cookiecutter.project_slug}}/backend/   # SHRUNK in Task 13 (+ Dockerfile, Dockerfile.worker, vendor/.gitkeep)
+scripts/e2e_local.sh                   # MODIFIED in Task 14 (vendor local wheel)
+.github/workflows/ci.yml               # MODIFIED in Task 1 (core test job)
+.github/workflows/e2e.yml              # MODIFIED in Task 14 (core/** path trigger)
 ```
 
 Not extracted (stays copy-in, YAGNI): `timing.py`, `logging.py`, `audit.py`, `sanitize.py` middleware — they are small, cosmetic, and users customize them; extraction adds API surface without fixing any known bug.
@@ -50,7 +59,8 @@ Not extracted (stays copy-in, YAGNI): `timing.py`, `logging.py`, `audit.py`, `sa
 
 - Work on branch `v2-phase0-lich-core`.
 - Python env: `cd core && pip install -e ".[dev,postgres,redis,auth]"` after Task 1; all `pytest` commands run from `core/`.
-- Tasks 1–12 are greenfield (no template changes). Tasks 13–14 are **[RE-VERIFY]** — the template and e2e harness will have changed during v1 hardening; re-read every file before applying snippets.
+- Tasks 1–12 are greenfield (no template changes). Tasks 13–14 were re-verified against v1.15.3 on 2026-12-28 (static read). If the template changes again before execution (anything after commit b5db1f1), re-diff `backend/` first.
+- Minimal viable slice (see end of file): Tasks 1,2,3,4,6,7,8,9,10,11,12 + 13,14. Tasks 5 and 15 can follow in a second PR.
 - Delete NOTHING from the template until Task 13.
 
 ---
@@ -110,15 +120,18 @@ authors = [{ name = "Babak", email = "babak@dotech.fi" }]
 requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.110.0",
-    "pydantic>=2.5.0",
+    "pydantic[email]>=2.5.0",   # [v1.15.3] template DTOs use EmailStr -> email-validator
     "pydantic-settings>=2.1.0",
 ]
 
 [project.optional-dependencies]
 postgres = ["sqlalchemy>=2.0.0", "asyncpg>=0.29.0"]
-mongo = ["beanie>=1.24.0"]
+# [v1.15.3] beanie 2.x breaks init_beanie against current motor (client.append_metadata) - keep <2
+mongo = ["motor>=3.3.0", "beanie>=1.24.0,<2"]
 redis = ["redis>=5.0.0"]
-auth = ["python-jose[cryptography]>=3.3.0", "passlib[bcrypt]>=1.7.4", "httpx>=0.26.0"]
+# [v1.15.3] bcrypt>=4.1 removed bcrypt.__about__, which passlib 1.7.4 reads -> hashing crashes. Keep <4.1.
+# python-jose: template floor is 3.3.0; run pip-audit (v1 P4 gate) and raise the floor if it flags CVEs.
+auth = ["python-jose[cryptography]>=3.3.0", "passlib[bcrypt]>=1.7.4", "bcrypt>=4.0.1,<4.1", "httpx>=0.26.0"]
 dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0", "httpx>=0.26.0"]
 
 [tool.setuptools.packages.find]
@@ -201,13 +214,39 @@ jobs:
           packages-dir: core/dist/
 ```
 
-- [ ] **Step 6: Verify workflow syntax and commit**
+- [ ] **Step 6: Add a core test job to ci.yml** **[v1.15.3]**
 
-Run: `python -c "import yaml; yaml.safe_load(open('.github/workflows/publish-core.yml'))" && echo OK`
+`ci.yml` today only installs/tests `cli/` (matrix 3.10-3.12). Add a second job so core is gated on every PR (otherwise core is only tested at publish time):
+
+```yaml
+  core:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Test lich-core
+        run: |
+          python -m pip install --upgrade pip
+          cd core
+          pip install -e ".[dev,postgres,redis,auth]"
+          python -m pytest -q
+```
+
+(Add `core/**` to ci.yml `paths` only if ci.yml gains a paths filter; it currently has none.)
+Note: the `mongo` extra is deliberately left out of CI-core install until a Beanie-touching test exists; the e2e mongodb leg covers it.
+
+- [ ] **Step 7: Verify workflow syntax and commit**
+
+Run: `python -c "import yaml; [yaml.safe_load(open(f)) for f in ('.github/workflows/publish-core.yml','.github/workflows/ci.yml')]" && echo OK`
 Expected: `OK`
 
 ```bash
-git add core/ .github/workflows/publish-core.yml
+git add core/ .github/workflows/publish-core.yml .github/workflows/ci.yml
 git commit -m "feat(core): lich-core package skeleton + publish workflow"
 ```
 
@@ -340,7 +379,11 @@ git commit -m "feat(core): extract exception hierarchy from template"
 - Source (read-only): `template/{{cookiecutter.project_slug}}/backend/internal/entities/base.py`
 
 Source has no Jinja. One deliberate fix during extraction: `datetime.utcnow()` is deprecated
-in Python 3.12 — use timezone-aware `datetime.now(timezone.utc)`.
+in Python 3.12 — replace the call, **but keep the values NAIVE UTC** **[v1.15.3]**. The template's SQLAlchemy
+columns are `Column(DateTime)` (no `timezone=True`) and `user_repo.py` copies `entity.created_at` straight into
+the model; asyncpg rejects tz-aware datetimes for `timestamp without time zone` (DataError -> register returns
+500 and e2e fails). Beanie's `UserDocument` also uses naive `datetime.utcnow`. Making entities tz-aware is a
+separate migration (columns + adapters), not part of Phase 0.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -405,7 +448,8 @@ from uuid import UUID, uuid4
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    """Naive UTC (matches v1 DB columns); not deprecated like datetime.utcnow()."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 @dataclass
@@ -816,10 +860,17 @@ git commit -m "feat(core): BaseService with get_or_404 helper"
 - Test: `core/tests/test_middleware.py`
 - Sources (read-only): `template/.../backend/api/middleware/{rate_limit,security,csrf}.py`
 
-Two fixes land during extraction (the whole point of lich-core — spec §3 rationale):
-1. **Rate limiter eviction**: the template version never removes idle IPs from `self.requests`
-   (memory leak). Fixed with a periodic sweep. Optional Redis backend via constructor kwarg.
+Two changes land during extraction (the whole point of lich-core — spec §3 rationale):
+1. **Rate limiter eviction** **[v1.15.3]**: the memory leak was ALREADY fixed in the template during v1 hardening
+   (`_sweep_stale` + `_last_sweep`, throttled to once per 60s; unit tests in template `tests/test_rate_limit.py`).
+   The core version below must keep behavioral parity (throttled sweep, stale = no timestamps in last 60s) and the
+   template test cases must be PORTED into `core/tests/test_middleware.py` (not lost when Task 13 deletes the
+   template copy): add `test_sweep_is_throttled` (a stale IP survives a sweep attempted inside the interval).
+   New in core: optional Redis backend via constructor kwarg. Known, accepted debt carried over verbatim:
+   the first `X-Forwarded-For` hop is client-controlled, so the limiter is bypassable unless a trusted proxy
+   overwrites the header - document it in the class docstring, fix post-Phase-0.
 2. `security.py` renamed to `security_headers.py` (spec module map).
+3. Exempt paths: add `/ready` and `/api/ready` to `EXEMPT_PATHS` (template health router serves both).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -875,8 +926,18 @@ def test_rate_limit_429_after_limit():
 def test_rate_limit_evicts_idle_ips():
     mw = RateLimitMiddleware(None, requests_per_minute=5, sweep_interval_seconds=0)
     mw.requests["1.2.3.4"] = [time.time() - 120]  # stale entry
+    mw.requests["5.6.7.8"] = [time.time()]        # active entry survives
     mw._sweep(now=time.time())
     assert "1.2.3.4" not in mw.requests
+    assert "5.6.7.8" in mw.requests
+
+
+def test_sweep_is_throttled():
+    # ported from template tests/test_rate_limit.py (v1.13+): no sweep inside the interval
+    mw = RateLimitMiddleware(None, requests_per_minute=5, sweep_interval_seconds=60)
+    mw.requests["1.2.3.4"] = [time.time() - 120]
+    mw._check_memory("9.9.9.9", time.time())  # triggers sweep only if interval elapsed
+    assert "1.2.3.4" in mw.requests
 
 
 def test_csrf_blocks_unsafe_without_token_and_allows_get():
@@ -931,7 +992,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-EXEMPT_PATHS = ("/health", "/api/health")
+EXEMPT_PATHS = ("/health", "/api/health", "/ready", "/api/ready")
 
 
 def client_ip_from(request: Request) -> str:
@@ -1052,6 +1113,12 @@ git commit -m "feat(core): middleware extraction — rate limiter gains idle-IP 
 - Test: `core/tests/test_config.py`
 - Source (read-only): `template/.../backend/pkg/config/settings.py`
 
+**[v1.15.3] Template behavior that core MUST preserve (all verified in current `pkg/config/settings.py`):**
+- `mongodb_url` ends with `?authSource=admin` (root user lives in the admin DB; without it the e2e mongodb leg cannot authenticate).
+- Guard compares `environment.lower() == "production"` (not case-sensitive) and checks only secrets that exist for the chosen auth strategy.
+- Env var names are the field names (`DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `MONGODB_HOST`, `MONGODB_USER`, `MONGODB_PASSWORD`, `MONGODB_DB`, `REDIS_HOST`, `JWT_SECRET_KEY`, `SECRET_KEY`, `ENVIRONMENT`) - `scripts/e2e_local.sh` sets exactly these; do not rename any field.
+- Behavior change to accept knowingly: v1 raises at `Settings()` construction (import time); core raises at app startup via `validate_secrets()`. The template test `tests/test_settings_guard.py` is therefore rewritten in Task 13 Step 3.
+
 De-Jinja decision: every conditional block (postgres/mongo/redis/keycloak/jwt) becomes an
 always-present optional group with the same field names and defaults; projects use what they need.
 The `"change-me"` guard (spec §Phase 1 of v1 hardening + D15) is built in: `validate_secrets()`
@@ -1092,6 +1159,15 @@ def test_validate_secrets_raises_in_production_with_defaults():
         s.validate_secrets()
     msg = str(exc.value)
     assert "secret_key" in msg and "jwt_secret_key" in msg
+
+
+def test_production_keycloak_does_not_demand_jwt_secret():
+    s = LichSettings(environment="Production", auth_strategy="keycloak", secret_key="x" * 43)
+    s.validate_secrets()  # no raise: case-insensitive env, jwt key irrelevant
+
+
+def test_mongodb_url_uses_admin_auth_source():
+    assert LichSettings().mongodb_url.endswith("?authSource=admin")
 
 
 def test_validate_secrets_ok_in_production_with_real_secrets():
@@ -1198,6 +1274,10 @@ class LichSettings(BaseSettings):
     # Security
     secret_key: str = Field(default=f"your-secret-key-{_PLACEHOLDER}-in-production")
 
+    # Which auth strategy the project uses; drives which secrets the production guard demands.
+    # Template subclass pins this to the cookiecutter choice (jwt_builtin | keycloak | auth_proxy | none).
+    auth_strategy: str = Field(default="jwt_builtin")
+
     @property
     def database_url(self) -> str:
         """Build async PostgreSQL URL."""
@@ -1211,7 +1291,7 @@ class LichSettings(BaseSettings):
         """Build MongoDB URL."""
         return (
             f"mongodb://{self.mongodb_user}:{self.mongodb_password}"
-            f"@{self.mongodb_host}:{self.mongodb_port}/{self.mongodb_db}"
+            f"@{self.mongodb_host}:{self.mongodb_port}/{self.mongodb_db}?authSource=admin"
         )
 
     @property
@@ -1226,11 +1306,14 @@ class LichSettings(BaseSettings):
 
         Raises LichConfigError listing every offending field.
         """
-        if self.environment != "production":
+        if self.environment.lower() != "production":
             return
+        names = ["secret_key"]
+        if self.auth_strategy == "jwt_builtin":  # keycloak/none projects have no JWT signing key
+            names.append("jwt_secret_key")
         offending = [
             name
-            for name in ("secret_key", "jwt_secret_key")
+            for name in names
             if _PLACEHOLDER in getattr(self, name).lower() or not getattr(self, name)
         ]
         if offending:
@@ -1244,7 +1327,7 @@ class LichSettings(BaseSettings):
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `cd core && python -m pytest tests/test_config.py -v`
-Expected: 5 PASSED
+Expected: 7 PASSED
 
 - [ ] **Step 5: Export and commit**
 
@@ -1479,7 +1562,9 @@ is application logic — register it app-side, e.g.:
 
     async def current_user(creds = Depends(security), svc = Depends(get_user_service)):
         claims = await verifier.verify(creds.credentials)
-        return await svc.get_or_create_external_user(claims)
+        # [v1.15.3] the template already ships UserService.create_external_user(email, username, first_name,
+        # last_name, keycloak_id): no password, is_verified=True (the IdP verified the email). Reuse it.
+        return await provision_from_claims(svc, claims)
 """
 import time
 from typing import Optional
@@ -1699,6 +1784,12 @@ git commit -m "feat(core): minimal type-keyed DI container"
 - Test: `core/tests/test_app.py`
 - Source (read-only): `template/.../backend/main.py`
 
+**[v1.15.3] Prefix gotcha:** `routers` are mounted at `settings.api_prefix` (default `/api/v1`). The template's
+`api/http/__init__.py` router ALREADY carries `/v1/auth`, `/v1/users` and `main.py` mounts it at `/api`. So the
+template's `Settings` subclass MUST set `api_prefix = "/api"`; otherwise routes become `/api/v1/v1/auth/...` and
+the e2e register/login step 404s. (Do not change the frozen C5 `create_app` signature to fix this.) Add a test:
+`create_app(LichSettings(api_prefix="/api"), routers=[router_with_v1_prefix])` serves `/api/v1/things`.
+
 Inversion of control: today the template's `main.py` wires everything by hand (middleware all
 commented out — review finding "security disabled by default"). `create_app()` wires CORS +
 security headers + rate limit by default, validates secrets, runs startup/shutdown hooks with the
@@ -1877,6 +1968,12 @@ def create_app(
     async def health_check():
         return {"status": "healthy", "service": settings.project_name}
 
+    # [v1.15.3] template main.py serves /ready and tests/test_api_integration.py asserts it
+    @app.get("/ready")
+    @app.get("/api/ready")
+    async def readiness_check():
+        return {"status": "ready", "service": settings.project_name}
+
     for router in routers:
         app.include_router(router, prefix=settings.api_prefix)
 
@@ -1894,7 +1991,7 @@ call passes `discover_plugins=False`, so the import never executes.
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `cd core && python -m pytest tests/test_app.py -v`
-Expected: 6 PASSED
+Expected: 6 PASSED (7 with the `/ready` + custom-prefix tests you add)
 
 - [ ] **Step 5: Export and commit**
 
@@ -2032,177 +2129,388 @@ git commit -m "feat(core): lich.plugins entry-point discovery in create_app"
 
 ---
 
-## Task 13: Template shrink **[RE-VERIFY]**
+## Task 13: Template shrink **[VERIFIED against v1.15.3, 2026-12-28 - static read, not yet executed]**
 
-**Files (re-read every one first — v1 hardening phases 1-2 modified them):**
-- Modify: `template/{{cookiecutter.project_slug}}/backend/requirements.txt`
-- Modify: `template/{{cookiecutter.project_slug}}/backend/main.py`
-- Modify: `template/{{cookiecutter.project_slug}}/backend/pkg/config/settings.py`
-- Modify: `template/{{cookiecutter.project_slug}}/backend/internal/entities/base.py`
-- Modify: `template/{{cookiecutter.project_slug}}/backend/internal/ports/repositories.py`
-- Modify: `template/{{cookiecutter.project_slug}}/backend/internal/services/auth_deps.py`
-- Modify: `template/{{cookiecutter.project_slug}}/backend/internal/services/user_service.py`
-- Delete: `backend/api/middleware/rate_limit.py`, `security.py`, `csrf.py`, `backend/pkg/errors/exceptions.py`
+**Files (all paths under `template/{{cookiecutter.project_slug}}/backend/`; each was read on 2026-12-28):**
+- Modify: `requirements.txt`, `main.py`, `pkg/config/settings.py`, `Dockerfile`, `Dockerfile.worker`
+- Modify (become thin shims, NOT deleted): `internal/entities/base.py`, `pkg/errors/exceptions.py`
+- Modify: `internal/ports/repositories.py`, `internal/services/auth_deps.py`, `api/middleware/__init__.py` (docstring only)
+- Modify tests: `tests/test_settings_guard.py` (rewrite), `tests/test_rate_limit.py` (delete - ported to core in Task 6)
+- Create: `internal/bootstrap.py`, `vendor/.gitkeep`
+- Delete: `api/middleware/rate_limit.py`, `api/middleware/security.py`, `api/middleware/csrf.py`
+- Keep untouched: `internal/services/user_service.py` (see Step 5), `api/http/auth.py`, `api/http/users.py`, `internal/services/__init__.py`, `internal/adapters/**`, `internal/adapters/cache/redis_cache.py`
 
-This task is written at design granularity because exact template content WILL have drifted
-(v1 Phase 1 adds the secret guard to settings.py; Phase 2 fixes auth_deps.py and rate_limit.py —
-those copies get *deleted* here in favor of the lich-core versions that already contain the fixes).
+Design rule for this task: **smallest diff that makes `lich_core` the runtime source of truth.** Where an import path is used in several places (`pkg.errors.exceptions`, `internal.entities.base`, `auth_deps.create_access_token`), keep the module as a one-line re-export so callers and the existing tests do not change. `grep` on 2026-12-28 found these consumers: `tests/test_user_service.py` and `internal/services/user_service.py` import `pkg.errors.exceptions`; `api/http/auth.py` and `internal/services/__init__.py` import `create_access_token`/`create_refresh_token` from `auth_deps`; `internal/adapters/cache/redis_cache.py` imports `CacheRepository` from `internal.ports.repositories`; `internal/entities/user.py` does `from .base import BaseEntity`.
 
-- [ ] **Step 1: Add lich-core to generated requirements**
+- [ ] **Step 1: requirements.txt** - add lich-core, keep every existing pin (they are the v1.15.x repairs; do NOT drop them just because core also declares them - the template pins are what the e2e image resolves against)
 
-In `backend/requirements.txt`, add at the top (keep the Jinja conditionals that select extras):
+Insert after the `# Core` header block in `requirements.txt`:
 
 ```
-lich-core[{% if cookiecutter.database == 'postgresql' %}postgres{% else %}mongo{% endif %}{% if cookiecutter.use_redis == 'yes' %},redis{% endif %}{% if cookiecutter.auth_strategy != 'none' %},auth{% endif %}]>=0.1.0
+# lich-core runtime (middleware, settings, auth helpers, app factory)
+lich-core[{% if cookiecutter.database == 'postgresql' %}postgres{% else %}mongo{% endif %}{% if cookiecutter.use_redis == 'yes' %},redis{% endif %}{% if cookiecutter.auth_strategy in ('jwt_builtin', 'keycloak') %},auth{% endif %}]>=0.1.0
 ```
 
-- [ ] **Step 2: Rewrite main.py on create_app**
+Leave `bcrypt>=4.0.1,<4.1`, `beanie>=1.24.0,<2`, `pydantic[email]`, `passlib[bcrypt]`, `python-jose[cryptography]`, `python-keycloak` lines exactly as they are. (`auth_strategy` also has an `auth_proxy` value in `cookiecutter.json`; it gets no `auth` extra, same as `none`. Note: the template currently defines no `get_current_user` for `auth_proxy` at all - pre-existing bug, out of scope, tracked separately.)
 
-Replace the FastAPI construction + commented middleware block + health endpoints in
-`backend/main.py` with:
+- [ ] **Step 2: Dockerfiles - make a locally built wheel installable before lich-core is on PyPI**
+
+Both Dockerfiles run `pip install -r requirements.txt` against a build context that only has `requirements.txt` copied at that point, so a vendored wheel would be invisible (the original Task 14 sed-into-requirements idea fails here). Fix once, permanently:
+
+`Dockerfile` (builder stage), replace the "Install dependencies" block with:
+
+```dockerfile
+# Install dependencies (vendor/ holds a locally built lich-core wheel during pre-PyPI development / e2e;
+# it is empty in normal projects and pip simply falls through to PyPI)
+COPY requirements.txt .
+COPY vendor/ ./vendor/
+ENV PIP_FIND_LINKS=/app/vendor
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
+```
+
+`Dockerfile.worker`: same two additions (`COPY vendor/ ./vendor/` and `ENV PIP_FIND_LINKS=/app/vendor`) before its `RUN pip install`.
+
+Create an empty `backend/vendor/.gitkeep` so `COPY vendor/` never fails. (`ENV PIP_FIND_LINKS` is a builder-stage setting only; the runtime stage copies `/opt/venv`.) (There is no `backend/.dockerignore` today, so `vendor/` is not excluded from the build context.)
+
+- [ ] **Step 3: pkg/config/settings.py becomes a subclass**
+
+Replace the whole file with:
 
 ```python
-from lich_core import create_app
-
-from pkg.config.settings import Settings
-from api.http import router as api_router
-from internal.bootstrap import startup, shutdown
-
-settings = Settings()
-app = create_app(
-    settings,
-    routers=[api_router],
-    on_startup=[startup],
-    on_shutdown=[shutdown],
-)
-```
-
-and create `backend/internal/bootstrap.py` that moves the current lifespan body (init_db, redis
-init behind the existing Jinja conditionals) into `async def startup(container)` / `async def
-shutdown(container)`, registering repos/services in the container:
-
-```python
-from lich_core import Container
-
-from internal.adapters.db.connection import init_db
-
-
-async def startup(container: Container) -> None:
-    await init_db()
-
-
-async def shutdown(container: Container) -> None:
-    pass
-```
-
-Repositories/services stay **request-scoped** via the existing FastAPI `get_user_service`
-dependency (a DB session must not be an app-level singleton); the container carries settings and
-future true singletons (cache client, external verifiers). Move the module-level
-`KeycloakVerifier` (Step 4) into the container here if the keycloak branch is active:
-`container.register(KeycloakVerifier, verifier)`. (Exact wiring depends on the post-v1
-session-management shape of `connection.py` — RE-VERIFY.)
-
-- [ ] **Step 3: Shrink settings.py to a subclass**
-
-`backend/pkg/config/settings.py` becomes (keeping the project-specific Jinja defaults only):
-
-```python
+"""
+Settings configuration. Everything generic lives in lich_core.LichSettings;
+this subclass only pins project-specific defaults.
+"""
 from lich_core import LichSettings
 from pydantic import Field
 
 
 class Settings(LichSettings):
+    """Application settings loaded from environment."""
+
     project_name: str = Field(default="{{ cookiecutter.project_slug }}")
+    # api/http/__init__.py already carries /v1/... and is mounted once under /api
+    api_prefix: str = Field(default="/api")
+    auth_strategy: str = Field(default="{{ cookiecutter.auth_strategy }}")
     db_name: str = Field(default="{{ cookiecutter.project_slug }}")
     mongodb_db: str = Field(default="{{ cookiecutter.project_slug }}")
     keycloak_realm: str = Field(default="{{ cookiecutter.project_slug }}")
     keycloak_client_id: str = Field(default="{{ cookiecutter.project_slug }}-web")
+    {%- if cookiecutter.use_structured_logging == 'yes' %}
+    log_format: str = Field(default="json")
+    {%- endif %}
 
 
+# Global settings instance (imported all over the backend: connection.py, auth.py, redis_cache.py, ...)
 settings = Settings()
 ```
 
-Delete the v1 secret-guard code here if v1 Phase 1 added it — the guard now lives in
-`LichSettings.validate_secrets()` and runs via create_app's lifespan.
+Field names are unchanged from v1 (env var contract with docker-compose and `scripts/e2e_local.sh`). The v1.13 construction-time `model_validator` is removed: the guard now runs in `create_app`'s lifespan via `validate_secrets()`.
 
-- [ ] **Step 4: Point domain code at lich_core**
+Rewrite `tests/test_settings_guard.py`:
 
-- `internal/entities/base.py` → replace body with `from lich_core.entities import BaseEntity  # noqa: F401` (kept as a module so existing imports in user.py keep working).
-- `internal/ports/repositories.py` → keep `UserRepository`, but `class UserRepository(Repository["User"])` importing `Repository` from `lich_core.ports`; keep only the User-specific abstract methods (get_by_email, get_by_username, keycloak conditional); delete the generic CRUD methods now inherited; delete the `CacheRepository` class (import from lich_core where used).
-- `pkg/errors/` usages → rewire imports to `from lich_core.errors import ...` (grep for `pkg.errors`), delete `pkg/errors/exceptions.py`.
-- `internal/services/auth_deps.py` → import `create_access_token`/`create_refresh_token`/`decode_token` from `lich_core.auth`; keycloak branch builds a module-level `KeycloakVerifier(settings.keycloak_url, settings.keycloak_realm, settings.keycloak_client_id)` and calls `await verifier.verify(token)`; user provisioning calls a new `UserService.get_or_create_external_user(claims)` method added to `user_service.py` (creates User with a random internal `secrets.token_urlsafe(32)` password hash — this is the durable fix for the Keycloak no-password crash, replacing whatever interim fix v1 Phase 2 applied).
-- Delete `api/middleware/rate_limit.py`, `api/middleware/security.py`, `api/middleware/csrf.py`; keep timing/logging/audit/sanitize.
+```python
+"""The app must refuse to start in production with placeholder secrets."""
+import pytest
+from lich_core.errors import LichConfigError
 
-- [ ] **Step 5: Verify by generation**
+from pkg.config.settings import Settings
 
-Run (from repo root):
 
-```bash
-pip install cookiecutter && rm -rf /tmp/lich-shrink-test && mkdir -p /tmp/lich-shrink-test
-cookiecutter template/ --no-input -o /tmp/lich-shrink-test
-grep -r "lich_core" /tmp/lich-shrink-test/*/backend/main.py
-! grep -rq "class RateLimitMiddleware" /tmp/lich-shrink-test/*/backend/ && echo "NO-COPY-IN-OK"
+def test_production_rejects_default_secret_key(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    with pytest.raises(LichConfigError, match="placeholder"):
+        Settings(_env_file=None).validate_secrets()
+
+
+def test_production_boots_with_real_secrets(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("SECRET_KEY", "a" * 64)
+    monkeypatch.setenv("JWT_SECRET_KEY", "b" * 64)
+    s = Settings(_env_file=None)
+    s.validate_secrets()
+    assert s.environment == "production"
+
+
+def test_development_allows_defaults(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    Settings(_env_file=None).validate_secrets()
 ```
 
-Expected: `lich_core` import present; `NO-COPY-IN-OK`.
+- [ ] **Step 4: Domain code points at lich_core (shims, not deletions)**
 
-- [ ] **Step 6: Run template's generated tests against local lich-core**
+`internal/entities/base.py` (no Jinja needed):
 
-```bash
-cd /tmp/lich-shrink-test/*/backend && python -m venv .venv && . .venv/bin/activate
-pip install -e /Users/babak/codes/DoTech/lich-framework/core"[postgres,redis,auth]" && pip install -r requirements.txt || true
-python -c "from main import app; print(type(app))"
+```python
+"""Re-export: BaseEntity lives in lich-core. Kept so `from .base import BaseEntity` keeps working
+and so `lich make entity` (which checks for this file) still finds it."""
+from lich_core.entities import BaseEntity  # noqa: F401
 ```
 
-Expected: `<class 'fastapi.applications.FastAPI'>` (full pytest run happens in Task 14's e2e).
+`pkg/errors/exceptions.py` (keeps `pkg/errors/__init__.py` and every existing import valid; class identity is shared with core so `except ConflictError` works across the boundary):
 
-- [ ] **Step 7: Commit**
+```python
+"""Re-export: error types live in lich-core."""
+from lich_core.errors import (  # noqa: F401
+    AppException,
+    AuthenticationError,
+    AuthorizationError,
+    ConflictError,
+    ExternalServiceError,
+    NotFoundError,
+    RateLimitError,
+    ValidationError,
+)
+```
+
+`internal/ports/repositories.py`: change the header imports and the class line; keep every Jinja conditional that exists today:
+
+```python
+from abc import abstractmethod
+from typing import Optional
+
+from lich_core.ports import CacheRepository, Repository  # noqa: F401  (CacheRepository re-exported for redis_cache.py)
+
+from internal.entities.user import User
+
+
+class UserRepository(Repository[User]):
+    """User repository port. Generic CRUD (create/get_by_id/update/delete/list_all/count) is inherited."""
+
+    @abstractmethod
+    async def get_by_email(self, email: str) -> Optional[User]: ...
+
+    @abstractmethod
+    async def get_by_username(self, username: str) -> Optional[User]: ...
+
+    {%- if cookiecutter.auth_strategy == 'keycloak' %}
+
+    @abstractmethod
+    async def get_by_keycloak_id(self, keycloak_id: str) -> Optional[User]: ...
+    {%- endif %}
+```
+
+Delete the local `CacheRepository` class entirely (its `{%- if use_redis %}` block). `Repository.create(entity)` uses the parameter name `entity`, template used `user`: the SQLAlchemy/Beanie adapters call these positionally (verified in `user_repo.py`/`user_service.py`), so no adapter change is needed - but grep for `create(user=` before committing.
+
+`internal/services/auth_deps.py`:
+- jwt_builtin branch: keep the public function names/signatures so `api/http/auth.py` and `services/__init__.py` need no change; delegate to core:
+
+```python
+{%- elif cookiecutter.auth_strategy == 'jwt_builtin' %}
+from datetime import timedelta
+from lich_core.auth import create_access_token as _core_access, create_refresh_token as _core_refresh, decode_token
+from lich_core.errors import AuthenticationError
+
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    """Create JWT access token (delegates to lich-core with this project's settings)."""
+    return _core_access(data, settings, expires_delta)
+
+
+def create_refresh_token(data: dict) -> str:
+    """Create JWT refresh token."""
+    return _core_refresh(data, settings)
+```
+
+  and in `get_current_user` replace the inline `jwt.decode(...)` + type check with `payload = decode_token(credentials.credentials, settings, expected_type="access")`, translating `AuthenticationError` into the same `HTTPException(401, "Invalid token")` the function raises today (the inline version also covers a missing `sub`, keep that check). The `can_login` -> 403 "Account is not active" check stays exactly as is (v1.15.3: `can_login` gates on `status == ACTIVE` only; `is_verified` is NOT a login gate - do not add one). `api/http/auth.py` `/refresh` still decodes with `jose.jwt` directly using `settings`; leave it (optional follow-up: use `decode_token(..., expected_type="refresh")`).
+- keycloak branch: replace the per-request `httpx` JWKS fetch with a module-level verifier and keep the provisioning path:
+
+```python
+from lich_core.auth import KeycloakVerifier
+from lich_core.errors import AuthenticationError, ExternalServiceError
+
+verifier = KeycloakVerifier(settings.keycloak_url, settings.keycloak_realm, settings.keycloak_client_id)
+...
+    try:
+        payload = await verifier.verify(credentials.credentials)
+    except AuthenticationError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    except ExternalServiceError:
+        raise HTTPException(status_code=503, detail="Identity provider unavailable")
+    # then unchanged: sub check -> get_by_keycloak_id -> email claim check -> create_external_user(...)
+```
+
+  Remove the now-unused `import httpx` / `from jose import jwt, JWTError` in that branch.
+- Do not touch `get_user_service` (v1.15.2 fix: session via `Depends(get_session)` so the post-yield commit runs). Repositories/services stay request-scoped; the container carries settings and true singletons only.
+
+`api/middleware/__init__.py`: update the usage docstring so the rate-limit/security/csrf examples import from `lich_core.middleware`.
+
+- [ ] **Step 5: UserService - leave it alone (the original plan's rewrite is obsolete)**
+
+The original plan asked for a new `UserService.get_or_create_external_user` with a random password hash to fix a Keycloak "no-password crash". That is already fixed: v1.15.x ships `create_external_user(email, username, first_name, last_name, keycloak_id)` (no password field exists on the Keycloak `User`, `is_verified=True` because the IdP verified the email, idempotent on existing email, collision-safe usernames). Self-registration (`create_user`) correctly leaves `is_verified=False` since v1.15.3; Google OAuth users are `is_verified=True`. lich-core never creates users and must not set or default `is_verified`. Only change in this file: nothing (its `pkg.errors.exceptions` import keeps working through the shim).
+
+- [ ] **Step 6: main.py on create_app + bootstrap**
+
+Replace `main.py` with (Jinja structure of the original kept where it matters; `python main.py` remains the container CMD):
+
+```python
+"""
+{{ cookiecutter.project_name }} - Backend API
+FastAPI application with Lich Architecture (runtime provided by lich-core)
+"""
+import uvicorn
+from lich_core import create_app
+
+from pkg.config.settings import settings
+from api.http import router as api_router
+from internal.bootstrap import startup, shutdown
+
+app = create_app(
+    settings,
+    routers=[api_router],
+    on_startup=[startup],
+    on_shutdown=[shutdown],
+    title="{{ cookiecutter.project_name }} API",
+)
+
+# ============================================================
+# OPTIONAL MIDDLEWARES - uncomment to enable
+# (security headers + rate limiting are ON by default in create_app)
+# ============================================================
+# from lich_core.middleware import CSRFMiddleware
+# app.add_middleware(CSRFMiddleware, secret_key=settings.secret_key)
+# from api.middleware.timing import TimingMiddleware
+# app.add_middleware(TimingMiddleware)
+# from api.middleware.logging import RequestLoggingMiddleware
+# app.add_middleware(RequestLoggingMiddleware)
+# from api.middleware.audit import AuditMiddleware
+# app.add_middleware(AuditMiddleware)
+# from api.middleware.sanitize import SanitizeMiddleware
+# app.add_middleware(SanitizeMiddleware)
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        "main:app",
+        host=settings.api_host,
+        port=settings.api_port,
+        reload=settings.debug,
+    )
+```
+
+(`/health`, `/ready`, `/api/health`, `/api/ready` and the AppException handler come from create_app / the existing health router; `app.include_router(api_router, prefix="/api")` is now `create_app(routers=[api_router])`, mounted at `settings.api_prefix` which the template `Settings` pins to `/api`.)
+
+Create `internal/bootstrap.py` (moves the old lifespan body; adds the close calls v1 never made):
+
+```python
+"""Startup/shutdown hooks passed to lich_core.create_app()."""
+from lich_core import Container
+{%- if cookiecutter.use_structured_logging == 'yes' %}
+from pkg.logger.setup import setup_logging, get_logger
+{%- endif %}
+
+
+async def startup(container: Container) -> None:
+    {%- if cookiecutter.use_structured_logging == 'yes' %}
+    setup_logging()
+    get_logger(__name__).info("Starting {{ cookiecutter.project_name }} API")
+    {%- endif %}
+    from internal.adapters.db.connection import init_db
+    await init_db()
+    {%- if cookiecutter.use_redis == 'yes' %}
+    from internal.adapters.cache.redis_cache import init_redis
+    await init_redis()
+    {%- endif %}
+
+
+async def shutdown(container: Container) -> None:
+    {%- if cookiecutter.use_redis == 'yes' %}
+    from internal.adapters.cache.redis_cache import close_redis
+    await close_redis()
+    {%- endif %}
+    {%- if cookiecutter.database == 'mongodb' %}
+    from internal.adapters.db.connection import close_db
+    await close_db()
+    {%- endif %}
+```
+
+Note on the lifespan-vs-tests behavior (verified in `scripts/e2e_local.sh` comments): the integration tests use `httpx.ASGITransport`, which does NOT run lifespan, so `init_db()` still has to be run explicitly before pytest in e2e (it already is, step 4b) and the secret guard never fires in tests.
+
+- [ ] **Step 7: Delete the copies that now live in core and move their tests**
 
 ```bash
-git add template/
-git commit -m "feat(template)!: shrink to skeleton + domain code on lich-core (generated projects now depend on lich-core)"
+cd "template/{{cookiecutter.project_slug}}/backend"
+git rm api/middleware/rate_limit.py api/middleware/security.py api/middleware/csrf.py tests/test_rate_limit.py
 ```
+
+(`tests/test_rate_limit.py`'s two cases were ported into `core/tests/test_middleware.py` in Task 6; confirm they exist there first.) `timing.py`, `logging.py`, `audit.py`, `sanitize.py` stay copy-in.
+
+- [ ] **Step 8: Verify by generation (all auth/db combos that import differently)**
+
+```bash
+rm -rf /tmp/lich-shrink-test && mkdir -p /tmp/lich-shrink-test
+for combo in "postgresql jwt_builtin" "mongodb none" "postgresql keycloak"; do
+  set -- $combo
+  python -m cookiecutter template/ --no-input -o /tmp/lich-shrink-test project_slug="t_$1_$2" database=$1 auth_strategy=$2 use_redis=yes
+done
+grep -l "lich_core" /tmp/lich-shrink-test/*/backend/main.py
+! grep -rq "class RateLimitMiddleware" /tmp/lich-shrink-test/*/backend/ && echo NO-COPY-IN-OK
+```
+
+Expected: 3 files listed; `NO-COPY-IN-OK`.
+
+- [ ] **Step 9: Import smoke + unit tests against the local core, all three combos**
+
+```bash
+for d in /tmp/lich-shrink-test/*/backend; do
+  ( cd "$d" && python -m venv .venv && . .venv/bin/activate \
+    && pip install -q -e "/Users/babak/codes/DoTech/lich-framework/core[postgres,mongo,redis,auth]" \
+    && pip install -q -r <(grep -v '^lich-core' requirements.txt) \
+    && python -c "from main import app; print(type(app).__name__)" \
+    && python -m pytest -q tests/test_settings_guard.py tests/test_user_entity.py tests/test_user_service.py tests/test_dto_validation.py )
+done
+```
+
+Expected: `FastAPI` printed, tests pass for each combo (DB-backed tests are skipped/failing here without a DB; the full DB-backed run is Task 14). **Do NOT use `|| true`** (the original plan did; it hid install failures).
+
+- [ ] **Step 10: Commit**
+
+```bash
+git add template/ core/
+git commit -m "feat(template)!: generated projects run on lich-core (middleware, settings, errors, entity base, JWT/Keycloak helpers)"
+```
+
+Known behavior changes to call out in the changelog: security headers and rate limiting (60/min/IP) are now ON by default (v1 had them commented out); `Settings()` no longer raises at construction in production (raises at app startup); `docs_url` etc. unchanged.
 
 ---
 
-## Task 14: Golden-path e2e with lich-core **[RE-VERIFY]**
+## Task 14: Golden-path e2e with lich-core **[VERIFIED against v1.15.3 harness, 2026-12-28 - static read, not yet executed]**
 
-**Files (created by v1 Phase 4 — re-read them first):**
+**Files (read on 2026-12-28):**
 - Modify: `scripts/e2e_local.sh`
 - Modify: `.github/workflows/e2e.yml`
 
-lich-core is not on PyPI during development, so the generated project's Docker build must find it
-locally: build the wheel, drop it into the generated backend as `vendor/`, and let pip's
-`--find-links` resolve `lich-core>=0.1.0` from there (falls back to PyPI transparently after
-the first `core-v*` release).
+Facts about the current harness that the original Task 14 got wrong:
+- The script's variables are `REPO_ROOT`, `WORKDIR`, `SLUG` (generated dir = `$WORKDIR/$SLUG`); there is no `GEN_DIR`.
+- After step 1 the script has already `cd "$WORKDIR/$SLUG"`, so a bare `core/` path would not resolve - use `$REPO_ROOT/core`.
+- The image is built by `docker build -t e2e-backend ./backend` (step 4); `pip install -r requirements.txt` happens inside the builder stage with only `requirements.txt` copied -> the vendoring has to go through the Dockerfile change in Task 13 Step 2 (`COPY vendor/` + `PIP_FIND_LINKS`), not a sed on `requirements.txt`.
+- Matrix legs: `postgresql+jwt_builtin` and `mongodb+none` (keycloak is not covered by e2e; Task 13 Step 9 import smoke is its only check).
+- `e2e.yml` runs on `pull_request` with a `paths:` filter (`cli/**`, `template/**`, `scripts/e2e_local.sh`, `.github/workflows/e2e.yml`) plus a nightly cron and `workflow_dispatch`; it installs `./cli` and `cookiecutter` only, and `python -m build` is installed by the script itself.
 
-- [ ] **Step 1: Add wheel vendoring to e2e_local.sh**
+- [ ] **Step 1: Vendor the local lich-core wheel in e2e_local.sh**
 
-After the "generate project" step and before the docker build step in `scripts/e2e_local.sh`, insert:
+Insert after step 1 (generation) and before step 2 ("Boot infra"):
 
 ```bash
-# --- vendor local lich-core wheel so the Docker build can resolve it pre-PyPI ---
+echo "=== 1b. Build local lich-core wheel and vendor it into the backend build context ==="
 python -m pip install --quiet build
-python -m build --wheel core/ --outdir "${GEN_DIR}/backend/vendor/"
-# pip reads --find-links from within requirements files
-sed -i.bak '1i\
---find-links=vendor/
-' "${GEN_DIR}/backend/requirements.txt" && rm "${GEN_DIR}/backend/requirements.txt.bak"
+mkdir -p backend/vendor
+python -m build --wheel "$REPO_ROOT/core" --outdir "$PWD/backend/vendor"
+ls backend/vendor
 ```
 
-(`GEN_DIR` = the generated project dir variable used by the script — RE-VERIFY its actual name.)
+(`$PWD` is `$WORKDIR/$SLUG` at that point. The Dockerfile's `PIP_FIND_LINKS=/app/vendor` makes `lich-core>=0.1.0` resolve to this wheel; once `core-v0.1.0` is on PyPI the same line still works because pip considers both sources.) Nothing else in the script changes: `BACKEND_ENV`, the `init_db` pre-step (4b), in-image pytest (5), container start (6), `/api/health` wait (7) and register+login (8) remain as they are.
 
-- [ ] **Step 2: Run both matrix combos locally**
+- [ ] **Step 2: Run both matrix legs locally**
 
 Run: `./scripts/e2e_local.sh postgresql jwt_builtin && ./scripts/e2e_local.sh mongodb none`
-Expected: both end with `=== E2E PASSED ... ===`, exit 0. A failure here is a real Phase 0
-regression — fix the template/core issue it reveals; do not weaken the script.
+Expected: each ends with `=== E2E PASSED (database=... auth=...) ===`, exit 0. Failures to expect first, in order of likelihood: (a) `/api/v1/v1/...` 404 -> `api_prefix` not `/api` (Task 11 gotcha); (b) postgres register 500 `can't subtract offset-naive and offset-aware datetimes` -> BaseEntity made tz-aware (Task 3); (c) mongo auth failure -> `authSource=admin` missing (Task 7); (d) in-image pytest 429s -> the shared module-level `app` hit the new default 60/min rate limit; count requests in `tests/test_api_integration.py` and, if needed, give `create_app` callers an env switch rather than weakening the limiter; (e) `Could not find a version that satisfies lich-core` -> `vendor/` not copied or `PIP_FIND_LINKS` missing. Treat a failure as a real regression - fix core/template, never weaken the script.
 
-- [ ] **Step 3: Ensure CI builds the wheel too**
+- [ ] **Step 3: Trigger e2e on core changes**
 
-In `.github/workflows/e2e.yml`, the runner script already does the vendoring (Step 1 runs inside
-`e2e_local.sh`), so the only change needed is triggering: add `core/**` to the `paths:` filter so
-core changes run the e2e. Verify with:
+In `.github/workflows/e2e.yml` add `"core/**"` to the `pull_request.paths` list. (No other workflow change: the script builds the wheel itself.) Verify:
 
 Run: `python -c "import yaml; d=yaml.safe_load(open('.github/workflows/e2e.yml')); print(d[True]['pull_request']['paths'])"`
 Expected: list includes `core/**`.
@@ -2211,7 +2519,7 @@ Expected: list includes `core/**`.
 
 ```bash
 git add scripts/e2e_local.sh .github/workflows/e2e.yml
-git commit -m "test(e2e): golden path runs generated project against local lich-core wheel"
+git commit -m "test(e2e): golden path runs generated project against a locally built lich-core wheel"
 ```
 
 ---
@@ -2309,10 +2617,36 @@ Report to the human: Phase 0 complete, list commits, core test count, e2e status
 | 0.6 JWT + Keycloak adapters | 8, 9 |
 | 0.7 create_app + DI container | 10, 11 |
 | 0.8 plugin entry points | 12 |
-| 0.9 template shrink | 13 [RE-VERIFY] |
-| 0.10 golden-path e2e | 14 [RE-VERIFY] |
+| 0.9 template shrink | 13 |
+| 0.10 golden-path e2e | 14 |
 | 0.11 semver + deprecation doc | 15 |
 
 Deviations from spec (intentional, YAGNI): `services/base.py` ships only `get_or_404`;
 timing/logging/audit/sanitize middleware stay copy-in; no DB adapters extracted in Phase 0
 (SQLAlchemy/Beanie repo bases deferred until the session-management shape settles post-v1-Phase 2).
+
+
+---
+
+## Minimal viable slice (added 2026-12-28)
+
+Goal: a generated project really imports `lich_core` at runtime and both e2e legs stay green.
+
+| Needed | Task | Why |
+|---|---|---|
+| yes | 1 | package, pins, CI job (publish workflow can wait) |
+| yes | 2 | errors (config guard + AppException handler; template shim re-exports it) |
+| yes | 3 | BaseEntity (naive UTC) |
+| yes | 4 | Repository/CacheRepository (`UserRepository(Repository[User])`, redis adapter imports CacheRepository) |
+| yes | 6 | rate limit + security headers (create_app imports them; CSRF file can ride along) |
+| yes | 7 | LichSettings (template Settings subclasses it) |
+| yes | 8 | JWT helpers (auth_deps delegates) |
+| yes | 9 | KeycloakVerifier (keycloak branch of auth_deps; only the code, no e2e leg covers it) |
+| yes | 10 | Container (create_app signature) |
+| yes | 11 | create_app |
+| yes | 13, 14 | template shrink + e2e wheel vendoring |
+| later | 5 | BaseService only ships `get_or_404`; template UserService does not use it |
+| yes | 12 | small (~100 lines); needed because frozen contract C5 makes `discover_plugins=True` the default |
+| later | 15 | VERSIONING.md/changelog; publish to PyPI is a human step anyway |
+
+If Task 5 is deferred, simply do not export `BaseService` from `lich_core.__init__` yet. Do not change `create_app` defaults: they are frozen in CONTRACTS C5.

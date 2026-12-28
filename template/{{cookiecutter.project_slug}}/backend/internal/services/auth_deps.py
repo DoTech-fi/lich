@@ -6,11 +6,12 @@ from typing import Optional
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 {%- if cookiecutter.auth_strategy == 'keycloak' %}
-from jose import jwt, JWTError
-import httpx
+from lich_core.auth import KeycloakVerifier
+from lich_core.errors import AuthenticationError, ExternalServiceError
 {%- elif cookiecutter.auth_strategy == 'jwt_builtin' %}
-from jose import jwt, JWTError
-from datetime import datetime, timedelta
+from datetime import timedelta
+from lich_core.auth import create_access_token as _core_access, create_refresh_token as _core_refresh, decode_token
+from lich_core.errors import AuthenticationError
 {%- endif %}
 
 from pkg.config.settings import settings
@@ -26,6 +27,17 @@ from internal.adapters.db.user_repo import BeanieUserRepository
 
 
 security = HTTPBearer(auto_error=False)
+{%- if cookiecutter.auth_strategy == 'keycloak' %}
+
+# Module-level verifier: caches the JWKS and enforces issuer, audience, expiry and typ=Bearer.
+# Set KEYCLOAK_ISSUER when the token issuer URL differs from the internal KEYCLOAK_URL.
+verifier = KeycloakVerifier(
+    settings.keycloak_url,
+    settings.keycloak_realm,
+    settings.keycloak_client_id,
+    issuer=settings.keycloak_issuer or None,
+)
+{%- endif %}
 
 
 {%- if cookiecutter.database == 'postgresql' %}
@@ -62,74 +74,56 @@ async def get_current_user(
         )
     
     try:
-        # Get Keycloak public key and verify token
-        async with httpx.AsyncClient() as client:
-            response = await client.get(
-                f"{settings.keycloak_url}/realms/{settings.keycloak_realm}/protocol/openid-connect/certs"
-            )
-            jwks = response.json()
-        
-        # Decode token
-        token = credentials.credentials
-        payload = jwt.decode(
-            token,
-            jwks,
-            algorithms=["RS256"],
-            audience=settings.keycloak_client_id,
-        )
-        
-        keycloak_id = payload.get("sub")
-        if not keycloak_id:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid token",
-            )
-        
-        # Get or create user
-        user = await user_service.user_repo.get_by_keycloak_id(keycloak_id)
-        if not user:
-            email = payload.get("email")
-            if not email:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Token has no email claim",
-                )
-            user = await user_service.create_external_user(
-                email=email,
-                username=payload.get("preferred_username"),
-                first_name=payload.get("given_name", ""),
-                last_name=payload.get("family_name", ""),
-                keycloak_id=keycloak_id,
-            )
-
-        return user
-        
-    except JWTError as e:
+        payload = await verifier.verify(credentials.credentials)
+    except AuthenticationError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token",
         )
+    except ExternalServiceError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Identity provider unavailable",
+        )
+
+    keycloak_id = payload.get("sub")
+    if not keycloak_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+        )
+    
+    # Get or create user
+    user = await user_service.user_repo.get_by_keycloak_id(keycloak_id)
+    if not user:
+        email = payload.get("email")
+        if not email:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has no email claim",
+            )
+        user = await user_service.create_external_user(
+            email=email,
+            username=payload.get("preferred_username"),
+            first_name=payload.get("given_name", ""),
+            last_name=payload.get("family_name", ""),
+            keycloak_id=keycloak_id,
+        )
+
+    return user
 
 
 {%- elif cookiecutter.auth_strategy == 'jwt_builtin' %}
 
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    """Create JWT access token."""
-    to_encode = data.copy()
-    expire = datetime.utcnow() + (
-        expires_delta or timedelta(minutes=settings.jwt_access_token_expire_minutes)
-    )
-    to_encode.update({"exp": expire, "type": "access"})
-    return jwt.encode(to_encode, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    """Create JWT access token (delegates to lich-core with this project's settings)."""
+    return _core_access(data, settings, expires_delta)
 
 
 def create_refresh_token(data: dict) -> str:
     """Create JWT refresh token."""
-    to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(days=settings.jwt_refresh_token_expire_days)
-    to_encode.update({"exp": expire, "type": "refresh"})
-    return jwt.encode(to_encode, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return _core_refresh(data, settings)
 
 
 async def get_current_user(
@@ -146,42 +140,37 @@ async def get_current_user(
         )
     
     try:
-        token = credentials.credentials
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret_key,
-            algorithms=[settings.jwt_algorithm],
-        )
-        
-        if payload.get("type") != "access":
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid token type",
-            )
-        
-        user_id = payload.get("sub")
-        if not user_id:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid token",
-            )
-        
-        from uuid import UUID
-        user = await user_service.get_user(UUID(user_id))
-        
-        if not user.can_login:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Account is not active",
-            )
-        
-        return user
-        
-    except JWTError:
+        payload = decode_token(credentials.credentials, settings, expected_type="access")
+    except AuthenticationError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token",
         )
+
+    user_id = payload.get("sub")
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+        )
+
+    from uuid import UUID
+    try:
+        user_uuid = UUID(user_id)
+    except (ValueError, AttributeError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+        )
+    user = await user_service.get_user(user_uuid)
+
+    if not user.can_login:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is not active",
+        )
+
+    return user
 
 
 {%- elif cookiecutter.auth_strategy == 'none' %}

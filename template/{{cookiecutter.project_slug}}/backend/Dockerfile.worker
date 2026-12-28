@@ -2,8 +2,10 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install dependencies
+# Install dependencies (vendor/ holds a locally built lich-core wheel during pre-PyPI development / e2e)
 COPY requirements.txt .
+COPY vendor/ ./vendor/
+ENV PIP_FIND_LINKS=/app/vendor
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application

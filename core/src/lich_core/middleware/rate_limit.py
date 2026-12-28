@@ -26,6 +26,20 @@ def _parse_networks(trusted: Sequence[str]):
     return [ipaddress.ip_network(t, strict=False) for t in trusted]
 
 
+def _normalise_ip(addr: str) -> str:
+    """Canonical rate-limit key: unwrap IPv4-mapped IPv6, collapse IPv6 to its /64 (one host rotates
+    through a whole /64). Non-IP strings (e.g. 'unknown', test peers) are returned unchanged."""
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return addr
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
 def client_ip_from(request: Request, trusted_networks=()) -> str:
     """Client IP for rate limiting.
 
@@ -35,7 +49,7 @@ def client_ip_from(request: Request, trusted_networks=()) -> str:
     """
     peer = request.client.host if request.client else "unknown"
     if not trusted_networks:
-        return peer
+        return _normalise_ip(peer)
 
     def is_trusted(addr: str) -> bool:
         try:
@@ -45,16 +59,17 @@ def client_ip_from(request: Request, trusted_networks=()) -> str:
         return any(ip in net for net in trusted_networks)
 
     if not is_trusted(peer):
-        return peer
-    forwarded = request.headers.get("x-forwarded-for", "")
+        return _normalise_ip(peer)
+    # Several X-Forwarded-For lines are equivalent to one comma-joined line (RFC 9110 5.3).
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for"))
     for hop in reversed([h.strip() for h in forwarded.split(",") if h.strip()]):
         try:
             ipaddress.ip_address(hop)
         except ValueError:
-            return peer  # malformed header: fall back to the proxy's own address
+            return _normalise_ip(peer)  # malformed header: fall back to the proxy's own address
         if not is_trusted(hop):
-            return hop
-    return peer
+            return _normalise_ip(hop)
+    return _normalise_ip(peer)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -77,6 +92,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._sweep_interval = sweep_interval_seconds
         self._trusted = _parse_networks(trusted_proxies)
         self._max_clients = max_tracked_clients
+        self._warned_xff = False
         self._last_sweep = time.time()
 
     def _sweep(self, now: float) -> None:
@@ -107,10 +123,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             self._sweep(now)
         minute_ago = now - 60
         if client_ip not in self.requests and len(self.requests) >= self._max_clients:
-            self._sweep(now)
-            if len(self.requests) >= self._max_clients:
-                return None  # table full of active clients: shed load instead of growing without bound
-        stamps = [t for t in self.requests.get(client_ip, []) if t > minute_ago]
+            # Table full: drop idle entries (throttled by the interval check above), then evict the
+            # least-recently-seen client so new clients are never locked out.
+            if now - self._last_sweep >= 1:  # at most one full scan per second
+                self._sweep(now)
+            while len(self.requests) >= self._max_clients:
+                del self.requests[next(iter(self.requests))]
+        stamps = [t for t in self.requests.pop(client_ip, []) if t > minute_ago]  # pop+reinsert = LRU order
         if len(stamps) >= self.requests_per_minute:
             self.requests[client_ip] = stamps
             return None
@@ -122,6 +141,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in EXEMPT_PATHS:
             return await call_next(request)
 
+        if not self._trusted and not self._warned_xff and request.headers.get("x-forwarded-for"):
+            self._warned_xff = True
+            logger.warning(
+                "X-Forwarded-For present but TRUSTED_PROXIES is empty: rate limiting keys on the proxy address, "
+                "so all clients behind it share one bucket. Set TRUSTED_PROXIES to your proxy network."
+            )
         client_ip = client_ip_from(request, self._trusted)
         if self._redis_url:
             try:

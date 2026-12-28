@@ -135,8 +135,10 @@ def test_xff_honoured_only_from_trusted_proxy_rightmost_untrusted():
 
     class Req:
         def __init__(self, peer, xff):
+            from starlette.datastructures import Headers
+
             self.client = type("C", (), {"host": peer})()
-            self.headers = {"x-forwarded-for": xff}
+            self.headers = Headers({"x-forwarded-for": xff})
 
     nets = _parse_networks(["10.0.0.0/8"])
     assert client_ip_from(Req("10.0.0.5", "9.9.9.9, 7.7.7.7, 10.0.0.9"), nets) == "7.7.7.7"
@@ -144,12 +146,31 @@ def test_xff_honoured_only_from_trusted_proxy_rightmost_untrusted():
     assert client_ip_from(Req("10.0.0.5", "garbage"), nets) == "10.0.0.5"
 
 
-def test_tracked_clients_are_capped():
+def test_table_cap_evicts_oldest_instead_of_locking_out_new_clients():
     from lich_core.middleware import RateLimitMiddleware
 
     mw = RateLimitMiddleware(None, requests_per_minute=5, max_tracked_clients=2)
     now = time.time()
-    assert mw._check_memory("a", now) is not None
-    assert mw._check_memory("b", now) is not None
-    assert mw._check_memory("c", now) is None
-    assert len(mw.requests) == 2
+    for ip in ("a", "b", "c"):
+        assert mw._check_memory(ip, now) is not None
+    assert len(mw.requests) == 2 and "c" in mw.requests and "a" not in mw.requests
+
+
+def test_ipv6_collapsed_to_64_and_v4_mapped_unwrapped():
+    from lich_core.middleware.rate_limit import _normalise_ip
+
+    assert _normalise_ip("2001:db8::1") == _normalise_ip("2001:db8::ffff") == "2001:db8::/64"
+    assert _normalise_ip("::ffff:1.2.3.4") == "1.2.3.4"
+    assert _normalise_ip("testclient") == "testclient"
+
+
+def test_multiple_xff_lines_are_combined():
+    from starlette.datastructures import Headers
+
+    from lich_core.middleware.rate_limit import _parse_networks, client_ip_from
+
+    class Req:
+        client = type("C", (), {"host": "10.0.0.5"})()
+        headers = Headers(raw=[(b"x-forwarded-for", b"6.6.6.6"), (b"x-forwarded-for", b"7.7.7.7")])
+
+    assert client_ip_from(Req, _parse_networks(["10.0.0.0/8"])) == "7.7.7.7"

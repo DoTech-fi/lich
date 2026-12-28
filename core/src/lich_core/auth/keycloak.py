@@ -11,6 +11,7 @@ is application logic — register it app-side, e.g.:
         # last_name, keycloak_id): no password, is_verified=True (the IdP verified the email). Reuse it.
         return await provision_from_claims(svc, claims)
 """
+import asyncio
 import time
 from typing import Optional
 
@@ -40,6 +41,8 @@ class KeycloakVerifier:
         self.issuer = issuer or f"{self.url}/realms/{realm}"
         self._jwks: Optional[dict] = None
         self._jwks_fetched_at: float = 0.0
+        self._last_refetch_attempt: float = 0.0
+        self._fetch_lock = asyncio.Lock()
 
     @property
     def jwks_url(self) -> str:
@@ -57,10 +60,11 @@ class KeycloakVerifier:
             raise ExternalServiceError("Keycloak", "JWKS endpoint unreachable") from exc
 
     async def _get_jwks(self) -> dict:
-        now = time.time()
-        if self._jwks is None or now - self._jwks_fetched_at >= self.jwks_ttl_seconds:
-            self._jwks = await self._fetch_jwks()
-            self._jwks_fetched_at = now
+        if self._jwks is None or time.time() - self._jwks_fetched_at >= self.jwks_ttl_seconds:
+            async with self._fetch_lock:  # single-flight: concurrent callers share one fetch
+                if self._jwks is None or time.time() - self._jwks_fetched_at >= self.jwks_ttl_seconds:
+                    self._jwks = await self._fetch_jwks()
+                    self._jwks_fetched_at = time.time()
         return self._jwks
 
     async def verify(self, token: str) -> dict:
@@ -73,12 +77,18 @@ class KeycloakVerifier:
             return self._decode(token, jwks)
         except JWTError:
             # Signing keys may have rotated: refetch once (rate limited so bad tokens can't hammer Keycloak).
-            if time.time() - self._jwks_fetched_at < self.min_refetch_seconds:
-                raise AuthenticationError("Invalid token") from None
-            self._jwks = await self._fetch_jwks()
-            self._jwks_fetched_at = time.time()
+            async with self._fetch_lock:
+                # Re-check inside the lock; failed attempts count too, so an unreachable
+                # Keycloak can't be hammered by a stream of bad tokens.
+                last = max(self._jwks_fetched_at, self._last_refetch_attempt)
+                if time.time() - last < self.min_refetch_seconds:
+                    jwks = self._jwks
+                else:
+                    self._last_refetch_attempt = time.time()
+                    self._jwks = jwks = await self._fetch_jwks()
+                    self._jwks_fetched_at = time.time()
             try:
-                return self._decode(token, self._jwks)
+                return self._decode(token, jwks)
             except JWTError as exc:
                 raise AuthenticationError("Invalid token") from exc
 

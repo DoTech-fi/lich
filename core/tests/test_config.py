@@ -76,3 +76,12 @@ def test_keycloak_issuer_defaults_empty_and_reads_env(monkeypatch):
     assert LichSettings(_env_file=None).keycloak_issuer == ""
     monkeypatch.setenv("KEYCLOAK_ISSUER", "https://id.example.com/realms/app")
     assert LichSettings(_env_file=None).keycloak_issuer == "https://id.example.com/realms/app"
+
+
+def test_unrecognised_environment_fails_closed():
+    import pytest
+    from lich_core.errors import LichConfigError
+
+    for env in ("prod", "staging", "", "Production "):
+        with pytest.raises(LichConfigError):
+            LichSettings(_env_file=None, environment=env).validate_secrets()

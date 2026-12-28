@@ -18,6 +18,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from lich_core.errors import LichConfigError
 
 _PLACEHOLDER = "change-me"
+_LOCAL_ENVIRONMENTS = frozenset({"development", "dev", "local", "test", "testing"})
 # Normalised (lowercase, "_" -> "-") substrings that mark a shipped/example secret.
 _PLACEHOLDER_MARKERS = (
     "change-me",
@@ -131,11 +132,13 @@ class LichSettings(BaseSettings):
         return f"redis://{self.redis_host}:{self.redis_port}/0"
 
     def validate_secrets(self) -> None:
-        """Refuse to run production with placeholder secrets.
+        """Refuse to run outside local environments with placeholder secrets.
 
         Raises LichConfigError listing every offending field.
         """
-        if self.environment.lower() != "production":
+        # Fail closed: only an explicit local allowlist skips validation, so an unset,
+        # misspelled or unrecognised ENVIRONMENT on a deployed host is still checked.
+        if self.environment.strip().lower() in _LOCAL_ENVIRONMENTS:
             return
         names = ["secret_key"]
         if self.auth_strategy == "jwt_builtin":  # keycloak/none projects have no JWT signing key

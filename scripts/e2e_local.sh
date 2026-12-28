@@ -30,6 +30,12 @@ python -m cookiecutter "$REPO_ROOT/template" --no-input -o "$WORKDIR" \
   use_redis="yes"
 cd "$WORKDIR/$SLUG"
 
+echo "=== 1b. Build local lich-core wheel and vendor it into the backend build context ==="
+python -m pip install --quiet build
+mkdir -p backend/vendor
+python -m build --wheel "$REPO_ROOT/core" --outdir "$PWD/backend/vendor"
+ls backend/vendor
+
 echo "=== 2. Boot infra (db + redis only; skip traefik/adminer) ==="
 if [ "$DATABASE" = "postgresql" ]; then
   DB_SERVICE="postgres"
